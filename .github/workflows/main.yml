@@ -13,24 +13,27 @@ jobs:
         run: |
           F=$(find . -name settings.gradle -not -path './.git/*' | head -n 1)
           if [ -z "$F" ]; then
-            echo "settings.gradle NOT FOUND. Repo contains:"
-            find . -not -path './.git/*' | head -50
+            echo "settings.gradle NOT FOUND"
             exit 1
           fi
           echo "PROJECT_DIR=$(dirname "$F")" >> "$GITHUB_ENV"
       - name: Build APK
         run: gradle assembleDebug
         working-directory: ${{ env.PROJECT_DIR }}
-      - name: Make Magisk zip
+      - name: Assemble module
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           mkdir -p magisk/system/priv-app/AudioRouter
           cp app/build/outputs/apk/debug/app-debug.apk magisk/system/priv-app/AudioRouter/AudioRouter.apk
           chmod 755 magisk/META-INF/com/google/android/update-binary
-          cd magisk && zip -r ../AudioRouter-magisk.zip .
-      - uses: actions/upload-artifact@v4
+          ls -R magisk
+      - name: Upload flashable module
+        uses: actions/upload-artifact@v4
         with:
-          name: AudioRouter
-          path: |
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-            ${{ env.PROJECT_DIR }}/AudioRouter-magisk.zip
+          name: AudioRouter-module
+          path: ${{ env.PROJECT_DIR }}/magisk/
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioRouter-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
