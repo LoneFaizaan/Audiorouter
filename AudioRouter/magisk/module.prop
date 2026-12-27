@@ -1,0 +1,6 @@
+id=audiorouter
+name=Audio Router (priv-app)
+version=1.0
+versionCode=1
+author=you
+description=Installs Audio Router as a privileged app with MODIFY_AUDIO_ROUTING
