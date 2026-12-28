@@ -1,45 +1,235 @@
 package com.example.audiorouter;
 
-import android.app.*;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
-import android.media.*;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.os.IBinder;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 
 public class RouteService extends Service {
+    public static final String ACTION_START = "com.example.audiorouter.action.START";
+    public static final String ACTION_STOP = "com.example.audiorouter.action.STOP";
+    public static final String ACTION_STATUS = "com.example.audiorouter.action.STATUS";
+
+    public static final String EXTRA_PKG_1 = "pkg1";
+    public static final String EXTRA_DEV_1 = "dev1";
+    public static final String EXTRA_DEV_TYPE_1 = "devType1";
+    public static final String EXTRA_DEV_ADDR_1 = "devAddr1";
+    public static final String EXTRA_APP_LABEL_1 = "appLabel1";
+    public static final String EXTRA_DEV_LABEL_1 = "devLabel1";
+
+    public static final String EXTRA_PKG_2 = "pkg2";
+    public static final String EXTRA_DEV_2 = "dev2";
+    public static final String EXTRA_DEV_TYPE_2 = "devType2";
+    public static final String EXTRA_DEV_ADDR_2 = "devAddr2";
+    public static final String EXTRA_APP_LABEL_2 = "appLabel2";
+    public static final String EXTRA_DEV_LABEL_2 = "devLabel2";
+
+    public static final String EXTRA_ACTIVE = "active";
+    public static final String EXTRA_ERROR = "error";
+    public static final String EXTRA_MESSAGE = "message";
+
     private static final String P = "android.media.audiopolicy.";
+    private static final String CHANNEL_ID = "route";
+    private static final int NOTIF_ID = 1;
+    private static final int ERR_NOTIF_ID = 2;
+    private static final int AUDIO_SUCCESS = 0;
+
+    private static volatile boolean active = false;
+    private static volatile boolean lastError = false;
+    private static volatile String lastStatus = "Idle — choose 2 apps and 2 outputs below.";
+    private static volatile RoutingPlanner.RouteEntry activeEntry1 = null;
+    private static volatile RoutingPlanner.RouteEntry activeEntry2 = null;
+
     private AudioManager am;
     private Object policy;
 
-    @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        NotificationChannel ch = new NotificationChannel("route", "Audio routing", NotificationManager.IMPORTANCE_LOW);
-        getSystemService(NotificationManager.class).createNotificationChannel(ch);
-        startForeground(1, note("Starting..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        if (intent == null) return START_NOT_STICKY;
-        String msg;
-        try {
-            msg = route(intent.getStringExtra("pkg"), intent.getIntExtra("dev", -1));
-        } catch (InvocationTargetException e) {
-            Throwable c = e.getCause() != null ? e.getCause() : e;
-            msg = "Failed: " + c;
-        } catch (Throwable t) {
-            msg = "Failed: " + t;
+    public static boolean isRoutingActive() {
+        return active;
+    }
+
+    public static boolean hasLastError() {
+        return lastError;
+    }
+
+    public static String getLastStatus() {
+        return lastStatus;
+    }
+
+    public static RoutingPlanner.RouteEntry getActiveEntry1() {
+        return activeEntry1;
+    }
+
+    public static RoutingPlanner.RouteEntry getActiveEntry2() {
+        return activeEntry2;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        ensureNotificationChannel();
+        startForeground(
+                NOTIF_ID,
+                buildNotification("Applying audio routes...", null, false),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+
+        if (intent == null) {
+            stopAndClear("Routing stopped (no configuration).", false);
+            return START_NOT_STICKY;
         }
-        getSystemService(NotificationManager.class).notify(1, note(msg));
+
+        if (ACTION_STOP.equals(intent.getAction())) {
+            stopAndClear("Stopped.", false);
+            return START_NOT_STICKY;
+        }
+
+        am = getSystemService(AudioManager.class);
+        unregisterCurrentPolicy();
+
+        try {
+            applyRoutesFromIntent(intent);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            handleException(cause);
+        } catch (Throwable t) {
+            handleException(t);
+        }
         return START_NOT_STICKY;
     }
 
-    private String route(String pkg, int devId) throws Exception {
-        am = getSystemService(AudioManager.class);
-        int uid = getPackageManager().getApplicationInfo(pkg, 0).uid;
-        AudioDeviceInfo target = null;
-        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS))
-            if (d.getId() == devId) target = d;
-        if (target == null) return "Device not found";
+    private void applyRoutesFromIntent(Intent intent) throws Exception {
+        if (am == null) {
+            failAndStop("AudioManager service unavailable.");
+            return;
+        }
 
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(ERR_NOTIF_ID);
+
+        String pkg1 = intent.getStringExtra(EXTRA_PKG_1);
+        int dev1 = intent.getIntExtra(EXTRA_DEV_1, -1);
+        if (pkg1 == null || pkg1.isEmpty()) {
+            pkg1 = intent.getStringExtra("pkg");
+            if (dev1 == -1) dev1 = intent.getIntExtra("dev", -1);
+        }
+        int devType1 = intent.getIntExtra(EXTRA_DEV_TYPE_1, -1);
+        String devAddr1 = intent.getStringExtra(EXTRA_DEV_ADDR_1);
+        String appLabel1 = intent.getStringExtra(EXTRA_APP_LABEL_1);
+        String devLabel1 = intent.getStringExtra(EXTRA_DEV_LABEL_1);
+
+        String pkg2 = intent.getStringExtra(EXTRA_PKG_2);
+        int dev2 = intent.getIntExtra(EXTRA_DEV_2, -1);
+        int devType2 = intent.getIntExtra(EXTRA_DEV_TYPE_2, -1);
+        String devAddr2 = intent.getStringExtra(EXTRA_DEV_ADDR_2);
+        String appLabel2 = intent.getStringExtra(EXTRA_APP_LABEL_2);
+        String devLabel2 = intent.getStringExtra(EXTRA_DEV_LABEL_2);
+
+        if (pkg1 == null || pkg1.isEmpty() || dev1 < 0) {
+            failAndStop("Select App 1 and its output source.");
+            return;
+        }
+
+        RoutingPlanner.RouteEntry entry1 = buildRouteEntry(
+                pkg1, appLabel1, dev1, devType1, devAddr1, devLabel1);
+        if (entry1 == null) {
+            failAndStop("Output source for App 1 is no longer connected. Tap Refresh Devices.");
+            return;
+        }
+
+        RoutingPlanner.RouteEntry entry2 = null;
+        if (pkg2 != null && !pkg2.isEmpty() && dev2 >= 0) {
+            entry2 = buildRouteEntry(pkg2, appLabel2, dev2, devType2, devAddr2, devLabel2);
+            if (entry2 == null) {
+                failAndStop("Output source for App 2 is no longer connected. Tap Refresh Devices.");
+                return;
+            }
+        }
+
+        RoutingPlanner.ValidationResult validation = RoutingPlanner.validateDualSelection(entry1, entry2);
+        if (!validation.valid) {
+            failAndStop(validation.message);
+            return;
+        }
+
+        List<RoutingPlanner.RouteEntry> entries = new ArrayList<>(2);
+        entries.add(entry1);
+        if (entry2 != null) entries.add(entry2);
+
+        List<RoutingPlanner.DeviceMixGroup> groups = RoutingPlanner.groupByDevice(entries);
+        int result = registerPolicyWithRateFallback(groups);
+        if (result != AUDIO_SUCCESS) {
+            unregisterCurrentPolicy();
+            failAndStop("Could not activate audio routing (code " + result
+                    + "). Make sure both selected devices are connected, pause/restart both apps once, and retry.");
+            return;
+        }
+
+        activeEntry1 = entry1;
+        activeEntry2 = entry2;
+        active = true;
+        lastError = false;
+
+        String summary = formatRouteSummary(entry1, entry2);
+        if (validation.warning && !validation.message.isEmpty()) {
+            lastStatus = "Routing active:\n" + summary + "\n" + validation.message;
+        } else {
+            lastStatus = "Routing active:\n" + summary;
+        }
+
+        String shortTitle = entry2 != null
+                ? ("2 apps routed separately")
+                : (entry1.appLabel + " -> " + entry1.target.deviceLabel);
+        if (nm != null) {
+            nm.notify(NOTIF_ID, buildNotification(shortTitle, summary, true));
+        }
+        broadcastStatus();
+    }
+
+    private RoutingPlanner.RouteEntry buildRouteEntry(
+            String pkg,
+            String appLabel,
+            int devId,
+            int devType,
+            String devAddr,
+            String devLabel) throws PackageManager.NameNotFoundException {
+        PackageManager pm = getPackageManager();
+        ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+        String resolvedAppLabel = (appLabel != null && !appLabel.isEmpty())
+                ? appLabel
+                : pm.getApplicationLabel(ai).toString();
+        AudioDeviceInfo liveDev = AudioSystemHelper.findLiveDevice(am, devId, devType, devAddr);
+        if (liveDev == null) return null;
+
+        String resolvedDevLabel = (devLabel != null && !devLabel.isEmpty())
+                ? devLabel
+                : RoutingPlanner.formatDeviceLabel(liveDev.getType(), liveDev.getProductName());
+        String addr = liveDev.getAddress() != null ? liveDev.getAddress() : "";
+        RoutingPlanner.DeviceTarget target = new RoutingPlanner.DeviceTarget(
+                liveDev.getId(), liveDev.getType(), addr, resolvedDevLabel);
+        return new RoutingPlanner.RouteEntry(pkg, resolvedAppLabel, ai.uid, target);
+    }
+
+    private int registerPolicyWithRateFallback(List<RoutingPlanner.DeviceMixGroup> groups) throws Exception {
+        int result = tryRegisterPolicy(groups, 48000);
+        if (result == AUDIO_SUCCESS) return AUDIO_SUCCESS;
+
+        unregisterCurrentPolicy();
+        return tryRegisterPolicy(groups, 44100);
+    }
+
+    private int tryRegisterPolicy(List<RoutingPlanner.DeviceMixGroup> groups, int preferredRate) throws Exception {
         Class<?> ruleC = Class.forName(P + "AudioMixingRule");
         Class<?> ruleBC = Class.forName(P + "AudioMixingRule$Builder");
         Class<?> mixC = Class.forName(P + "AudioMix");
@@ -47,47 +237,181 @@ public class RouteService extends Service {
         Class<?> polC = Class.forName(P + "AudioPolicy");
         Class<?> polBC = Class.forName(P + "AudioPolicy$Builder");
 
-        Object rb = ruleBC.getConstructor().newInstance();
         int ruleUid = ruleC.getField("RULE_MATCH_UID").getInt(null);
-        ruleBC.getMethod("addMixRule", int.class, Object.class).invoke(rb, ruleUid, Integer.valueOf(uid));
-        Object rule = ruleBC.getMethod("build").invoke(rb);
-
-        AudioFormat fmt = new AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(48000)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build();
-        Object mb = mixBC.getConstructor(ruleC).newInstance(rule);
-        mixBC.getMethod("setFormat", AudioFormat.class).invoke(mb, fmt);
-        mixBC.getMethod("setRouteFlags", int.class).invoke(mb, mixC.getField("ROUTE_FLAG_RENDER").getInt(null));
-        mixBC.getMethod("setDevice", AudioDeviceInfo.class).invoke(mb, target);
-        Object mix = mixBC.getMethod("build").invoke(mb);
+        int flagRender = mixC.getField("ROUTE_FLAG_RENDER").getInt(null);
+        Method addMixRule = ruleBC.getMethod("addMixRule", int.class, Object.class);
+        Method ruleBuild = ruleBC.getMethod("build");
+        Method setFormat = mixBC.getMethod("setFormat", AudioFormat.class);
+        Method setRouteFlags = mixBC.getMethod("setRouteFlags", int.class);
+        Method setDevice = mixBC.getMethod("setDevice", AudioDeviceInfo.class);
+        Method mixBuild = mixBC.getMethod("build");
+        Method addMix = polBC.getMethod("addMix", mixC);
 
         Object pb = polBC.getConstructor(Context.class).newInstance(this);
-        polBC.getMethod("addMix", mixC).invoke(pb, mix);
-        policy = polBC.getMethod("build").invoke(pb);
+        for (RoutingPlanner.DeviceMixGroup group : groups) {
+            AudioDeviceInfo liveDev = AudioSystemHelper.findLiveDevice(
+                    am,
+                    group.target.deviceId,
+                    group.target.deviceType,
+                    group.target.deviceAddress);
+            if (liveDev == null) {
+                throw new IllegalStateException("Device disappeared: " + group.target.deviceLabel);
+            }
 
+            Object rb = ruleBC.getConstructor().newInstance();
+            for (RoutingPlanner.RouteEntry entry : group.entries) {
+                addMixRule.invoke(rb, ruleUid, Integer.valueOf(entry.uid));
+            }
+            Object rule = ruleBuild.invoke(rb);
+
+            int sampleRate = AudioSystemHelper.pickSampleRate(liveDev, preferredRate);
+            AudioFormat fmt = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build();
+
+            Object mb = mixBC.getConstructor(ruleC).newInstance(rule);
+            setFormat.invoke(mb, fmt);
+            setRouteFlags.invoke(mb, flagRender);
+            setDevice.invoke(mb, liveDev);
+            Object mix = mixBuild.invoke(mb);
+            addMix.invoke(pb, mix);
+        }
+
+        Object candidatePolicy = polBC.getMethod("build").invoke(pb);
         Method reg = AudioManager.class.getMethod("registerAudioPolicy", polC);
-        int r = (Integer) reg.invoke(am, policy);
-        return r == 0 ? pkg + " -> " + target.getProductName()
-                : "registerAudioPolicy failed (" + r + "). Restart the routed app and retry.";
+        int code = (Integer) reg.invoke(am, candidatePolicy);
+        if (code == AUDIO_SUCCESS) {
+            policy = candidatePolicy;
+        }
+        return code;
     }
 
-    private Notification note(String text) {
-        return new Notification.Builder(this, "route")
-                .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
-                .setContentTitle("Audio Router").setContentText(text).build();
+    private void handleException(Throwable t) {
+        unregisterCurrentPolicy();
+        if (t instanceof SecurityException) {
+            failAndStop("Permission denied: MODIFY_AUDIO_ROUTING is missing. "
+                    + "Install via the Magisk module (.zip) and reboot.");
+        } else if (t instanceof PackageManager.NameNotFoundException) {
+            failAndStop("One of the selected apps is no longer installed.");
+        } else {
+            String msg = t.getMessage();
+            failAndStop("Routing failed: " + (msg != null && !msg.isEmpty() ? msg : t.getClass().getSimpleName()));
+        }
     }
 
-    @Override public void onDestroy() {
+    private void failAndStop(String message) {
+        stopAndClear(message, true);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            Notification err = new Notification.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Audio Router Failed")
+                    .setContentText(message)
+                    .setStyle(new Notification.BigTextStyle().bigText(message))
+                    .setAutoCancel(true)
+                    .build();
+            nm.notify(ERR_NOTIF_ID, err);
+        }
+    }
+
+    private void stopAndClear(String message, boolean error) {
+        unregisterCurrentPolicy();
+        activeEntry1 = null;
+        activeEntry2 = null;
+        active = false;
+        lastError = error;
+        lastStatus = message;
+        broadcastStatus();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void unregisterCurrentPolicy() {
+        Object existing = policy;
+        policy = null;
+        if (existing == null || am == null) return;
         try {
-            if (policy != null) {
-                Class<?> polC = Class.forName(P + "AudioPolicy");
-                try { AudioManager.class.getMethod("unregisterAudioPolicyAsync", polC).invoke(am, policy); }
-                catch (NoSuchMethodException e) { AudioManager.class.getMethod("unregisterAudioPolicy", polC).invoke(am, policy); }
+            Class<?> polC = Class.forName(P + "AudioPolicy");
+            try {
+                AudioManager.class.getMethod("unregisterAudioPolicy", polC).invoke(am, existing);
+            } catch (NoSuchMethodException e) {
+                AudioManager.class.getMethod("unregisterAudioPolicyAsync", polC).invoke(am, existing);
             }
         } catch (Throwable ignored) {}
+    }
+
+    private String formatRouteSummary(RoutingPlanner.RouteEntry e1, RoutingPlanner.RouteEntry e2) {
+        if (e2 == null) {
+            return "App 1: " + e1.appLabel + " -> " + e1.target.deviceLabel;
+        }
+        return "App 1: " + e1.appLabel + " -> " + e1.target.deviceLabel
+                + "\nApp 2: " + e2.appLabel + " -> " + e2.target.deviceLabel;
+    }
+
+    private void ensureNotificationChannel() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "Audio routing", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("Keeps dual-app audio routing active");
+        nm.createNotificationChannel(ch);
+    }
+
+    private Notification buildNotification(String titleText, String bigText, boolean includeStopAction) {
+        Intent openIntent = new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(
+                this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+                .setContentTitle("Audio Router — " + titleText)
+                .setContentText(bigText != null ? bigText.replace("\n", " | ") : titleText)
+                .setContentIntent(openPi)
+                .setOngoing(includeStopAction);
+
+        if (bigText != null) {
+            b.setStyle(new Notification.BigTextStyle().bigText(bigText));
+        }
+
+        if (includeStopAction) {
+            Intent stopIntent = new Intent(this, RouteService.class).setAction(ACTION_STOP);
+            PendingIntent stopPi = PendingIntent.getService(
+                    this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Action stopAction = new Notification.Action.Builder(
+                    null, "Stop Routing", stopPi).build();
+            b.addAction(stopAction);
+        }
+        return b.build();
+    }
+
+    private void broadcastStatus() {
+        Intent statusIntent = new Intent(ACTION_STATUS)
+                .setPackage(getPackageName())
+                .putExtra(EXTRA_ACTIVE, active)
+                .putExtra(EXTRA_ERROR, lastError)
+                .putExtra(EXTRA_MESSAGE, lastStatus);
+        sendBroadcast(statusIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        unregisterCurrentPolicy();
+        if (active) {
+            activeEntry1 = null;
+            activeEntry2 = null;
+            active = false;
+            lastError = false;
+            lastStatus = "Stopped.";
+            broadcastStatus();
+        }
         super.onDestroy();
     }
 
-    @Override public IBinder onBind(Intent i) { return null; }
+    @Override
+    public IBinder onBind(Intent i) {
+        return null;
+    }
 }

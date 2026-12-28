@@ -1,0 +1,8 @@
+.gradle/
+**/build/
+local.properties
+*.iml
+*.apk
+*.zip
+AudioRouter/magisk/system/priv-app/
+.idea/

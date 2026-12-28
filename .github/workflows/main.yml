@@ -17,17 +17,20 @@ jobs:
             exit 1
           fi
           echo "PROJECT_DIR=$(dirname "$F")" >> "$GITHUB_ENV"
-      - name: Build APK
-        run: gradle assembleDebug
+      - name: Run unit tests & build APK
+        run: gradle testDebugUnitTest assembleDebug
         working-directory: ${{ env.PROJECT_DIR }}
       - name: Assemble module
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          mkdir -p magisk/system/priv-app/AudioRouter
-          cp app/build/outputs/apk/debug/app-debug.apk magisk/system/priv-app/AudioRouter/AudioRouter.apk
-          chmod 755 magisk/META-INF/com/google/android/update-binary
-          ls -R magisk
-      - name: Upload flashable module
+          bash build_module.sh app/build/outputs/apk/debug/app-debug.apk
+          ls -lh AudioRouter-magisk.zip app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload Magisk zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioRouter-magisk-zip
+          path: ${{ env.PROJECT_DIR }}/AudioRouter-magisk.zip
+      - name: Upload flashable module folder
         uses: actions/upload-artifact@v4
         with:
           name: AudioRouter-module
