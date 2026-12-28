@@ -1,6 +1,6 @@
 id=audiorouter
 name=Audio Router (KernelSU + Magisk + LSPosed)
-version=1.2
-versionCode=3
+version=1.3
+versionCode=4
 author=LoneFaizaan
-description=Dual-app audio output router using KernelSU/Magisk Root AudioPolicy + LSPosed AudioTrack pin & offload bypass.
+description=Dual-app audio router using KernelSU/Magisk UID-0 AudioPolicy + LSPosed pin & offload bypass. No /system mount (seamless APK/zip updates & safe soft-reboots).

@@ -1,14 +1,19 @@
 # Audio Router (KernelSU + Magisk + LSPosed)
 
 Routes **2 apps to 2 different audio output sources at the same time** (for example: **App 1 -> Phone Speaker** and **App 2 -> Bluetooth / USB Headset**), combining:
-1. **KernelSU / Magisk `su` UID-0 Daemon (`RootRouteDaemon`)**: registers Android `AudioPolicy` / `AudioMix` (`ROUTE_FLAG_RENDER` + `RULE_MATCH_UID` + `setUidDeviceAffinity`) directly as UID 0, working even on **KernelSU LKM** setups where `/system/priv-app` is not overlay-mounted.
-2. **Built-in LSPosed Module (`XposedAudioHook`)**: hooks `AudioTrack` & `MediaPlayer` (`setPreferredDevice`) and disables hardware compressed DSP offload (`isOffloadedPlaybackSupported` / `getPlaybackOffloadSupport` / `setOffloadedPlayback`) so streaming players like Spotify & YouTube cannot bypass dual-output mixes onto a single output.
+1. **KernelSU / Magisk `su` UID-0 Daemon (`RootRouteDaemon`)**: registers Android `AudioPolicy` / `AudioMix` (`ROUTE_FLAG_RENDER` + `RULE_MATCH_UID` + `setUidDeviceAffinity`) and toggles Multi-Audio Focus directly as UID 0 — **no `/system/priv-app` mount required**.
+2. **Built-in LSPosed Module (`XposedAudioHook`)**: hooks `AudioTrack` & `MediaPlayer` (`setPreferredDevice`) and disables hardware compressed DSP offload (`isOffloadedPlaybackSupported` / `getPlaybackOffloadSupport` / `setOffloadedPlayback`) inside scoped apps so streaming players like Spotify & YouTube cannot bypass dual-output mixes onto a single output.
+
+## Install & Upgrade (v1.3+)
+- **Zero `/system` overlay**: Starting in `v1.3`, the module no longer mounts `/system/priv-app`, so **uninstalling the module + Soft Reboot works cleanly**, and **future APK updates install right over the existing app** using the same permanent signing key.
+- **Migrating once from legacy `v1.1` / `v1.2`**:
+  - **Option A (Module zip):** Flash `AudioRouter-v1.3-magisk.zip` directly in KernelSU / Magisk and do **one full Reboot** (not Soft Reboot) so the kernel drops the legacy v1.2 `/system/priv-app` mount; `service.sh` auto-upgrades you to `v1.3` on boot.
+  - **Option B (APK only):** If replacing `v1.1` / `v1.2` manually with the APK, remove the old module + reboot once and uninstall the legacy ephemeral-key APK. From `v1.3` onward, any `v1.x.apk` or `.zip` installs straight over the old version without uninstalling anything.
 
 ## Setup (KernelSU + LSPosed)
-1. Download both `AudioRouter-magisk.zip` and `AudioRouter.apk` (matching signatures).
-2. Flash `AudioRouter-magisk.zip` in **KernelSU / KernelSU-Next / APatch / Magisk** -> **Modules**, and also install `AudioRouter.apk` if KernelSU doesn't mount `/system/priv-app` (the module's `service.sh` auto-installs the APK on boot if needed).
-3. Open **KernelSU / Magisk Manager** -> **Superuser** -> **Grant root access** to **Audio Router**.
-4. Open **LSPosed Manager** -> **Modules** -> Enable **Audio Router** -> tick **BOTH target apps** you want to route separately in **Scope** (and optionally Audio Router itself), then **reboot**.
+1. Flash `AudioRouter-v1.3-magisk.zip` in **KernelSU / KernelSU-Next / APatch / Magisk** -> **Modules** (or install `AudioRouter-v1.3.apk` directly).
+2. Open **KernelSU / Magisk Manager** -> **Superuser** -> **Grant root access** to **Audio Router**.
+3. Open **LSPosed Manager** -> **Modules** -> Enable **Audio Router** -> tick **BOTH target apps** you want to route separately in **Scope** (and optionally Audio Router itself), then reboot.
 
 ## Use (2 Apps -> 2 Different Outputs)
 1. Connect your second audio output (Bluetooth earbuds/speaker or USB/Type-C headset).

@@ -439,11 +439,15 @@ public class MainActivity extends Activity {
                 }
 
                 if (privGranted) {
-                    privAppBadge.setText("PrivApp: On");
+                    privAppBadge.setText("Policy: PrivApp");
+                    privAppBadge.setBackgroundResource(R.drawable.bg_banner_ok);
+                    privAppBadge.setTextColor(getColor(R.color.status_ok_text));
+                } else if (root.granted) {
+                    privAppBadge.setText("Policy: UID-0");
                     privAppBadge.setBackgroundResource(R.drawable.bg_banner_ok);
                     privAppBadge.setTextColor(getColor(R.color.status_ok_text));
                 } else {
-                    privAppBadge.setText(root.granted ? "PrivApp: Via su" : "PrivApp: Off");
+                    privAppBadge.setText("Policy: Off");
                     privAppBadge.setBackgroundResource(R.drawable.bg_pill_idle);
                     privAppBadge.setTextColor(getColor(R.color.status_idle_text));
                 }

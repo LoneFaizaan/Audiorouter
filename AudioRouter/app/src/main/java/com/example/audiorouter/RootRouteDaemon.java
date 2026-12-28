@@ -76,6 +76,23 @@ public final class RootRouteDaemon {
             if (sysContext != null) {
                 audioManager = sysContext.getSystemService(AudioManager.class);
             }
+            linkAudioDeathRecipient();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void linkAudioDeathRecipient() {
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder audioBinder = (IBinder) smClass.getMethod("getService", String.class)
+                    .invoke(null, "audio");
+            if (audioBinder != null) {
+                audioBinder.linkToDeath(() -> {
+                    synchronized (POLICY_LOCK) {
+                        activePolicy = null;
+                    }
+                    System.exit(0);
+                }, 0);
+            }
         } catch (Throwable ignored) {}
     }
 

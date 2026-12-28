@@ -428,8 +428,8 @@ public class RouteService extends Service {
         unregisterCurrentPolicy();
         RootShellHelper.daemonStop();
         if (t instanceof SecurityException) {
-            failAndStop("Permission denied: MODIFY_AUDIO_ROUTING is missing. "
-                    + "Grant Root access in KernelSU Manager (Superuser) OR flash the module (.zip) with overlayfs.",
+            failAndStop("Permission denied: grant Root access to Audio Router in KernelSU / Magisk Manager "
+                    + "(or switch Routing Engine to LSPosed Hook Only).",
                     startId);
         } else if (t instanceof PackageManager.NameNotFoundException) {
             failAndStop("One of the selected apps is no longer installed.", startId);

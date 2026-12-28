@@ -268,7 +268,14 @@ public final class RootShellHelper {
 
     public static String collectAudioDiagnostics(Context ctx, String appSummary, String lspConfig) {
         StringBuilder sb = new StringBuilder();
-        sb.append("=== AudioRouter v1.2 Diagnostics ===\n");
+        String ver = "unknown";
+        String apkPath = "";
+        try {
+            ver = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+            apkPath = ctx.getApplicationInfo().sourceDir;
+        } catch (Throwable ignored) {}
+        sb.append("=== AudioRouter v").append(ver).append(" Diagnostics ===\n");
+        sb.append("APK Path: ").append(apkPath).append('\n');
         sb.append("Priv-App MODIFY_AUDIO_ROUTING: ").append(AudioSystemHelper.hasRoutingPermission(ctx)).append('\n');
         RootStatus root = probeRoot();
         sb.append("Root (su): ").append(root.granted).append(" (").append(root.summary).append(")\n");

@@ -4,5 +4,5 @@ local.properties
 *.iml
 *.apk
 *.zip
-AudioRouter/magisk/system/priv-app/
+AudioRouter/magisk/AudioRouter.apk
 .idea/
