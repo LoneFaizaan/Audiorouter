@@ -5,6 +5,7 @@ set -e
 mkdir -p magisk/system/priv-app/AudioRouter
 cp "$1" magisk/system/priv-app/AudioRouter/AudioRouter.apk
 chmod 755 magisk/META-INF/com/google/android/update-binary
+chmod 755 magisk/customize.sh magisk/service.sh
 rm -f AudioRouter-magisk.zip
 (cd magisk && zip -r ../AudioRouter-magisk.zip .)
-echo "Flash AudioRouter-magisk.zip in Magisk > Modules, then reboot."
+echo "Flash AudioRouter-magisk.zip in KernelSU or Magisk > Modules, then reboot."

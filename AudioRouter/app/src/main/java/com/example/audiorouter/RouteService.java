@@ -5,7 +5,6 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -14,10 +13,14 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.os.IBinder;
+import com.example.audiorouter.xposed.XposedPrefsStore;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class RouteService extends Service {
     public static final String ACTION_START = "com.example.audiorouter.action.START";
@@ -38,6 +41,9 @@ public class RouteService extends Service {
     public static final String EXTRA_APP_LABEL_2 = "appLabel2";
     public static final String EXTRA_DEV_LABEL_2 = "devLabel2";
 
+    public static final String EXTRA_ENGINE_MODE = "engineMode";
+    public static final String EXTRA_DISABLE_OFFLOAD = "disableOffload";
+
     public static final String EXTRA_ACTIVE = "active";
     public static final String EXTRA_ERROR = "error";
     public static final String EXTRA_MESSAGE = "message";
@@ -51,9 +57,13 @@ public class RouteService extends Service {
     private static volatile boolean active = false;
     private static volatile boolean lastError = false;
     private static volatile String lastStatus = "Idle — choose 2 apps and 2 outputs below.";
+    private static volatile String lastXposedSerialized = "";
+    private static volatile RoutingPlanner.EngineMode activeEngineMode = RoutingPlanner.EngineMode.HYBRID;
     private static volatile RoutingPlanner.RouteEntry activeEntry1 = null;
     private static volatile RoutingPlanner.RouteEntry activeEntry2 = null;
 
+    private final ExecutorService serviceExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicInteger opSeq = new AtomicInteger(0);
     private AudioManager am;
     private Object policy;
 
@@ -67,6 +77,14 @@ public class RouteService extends Service {
 
     public static String getLastStatus() {
         return lastStatus;
+    }
+
+    public static String getLastXposedSerialized() {
+        return lastXposedSerialized;
+    }
+
+    public static RoutingPlanner.EngineMode getActiveEngineMode() {
+        return activeEngineMode;
     }
 
     public static RoutingPlanner.RouteEntry getActiveEntry1() {
@@ -85,35 +103,40 @@ public class RouteService extends Service {
                 buildNotification("Applying audio routes...", null, false),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
 
-        if (intent == null) {
-            stopAndClear("Routing stopped (no configuration).", false);
-            return START_NOT_STICKY;
-        }
-
-        if (ACTION_STOP.equals(intent.getAction())) {
-            stopAndClear("Stopped.", false);
-            return START_NOT_STICKY;
-        }
-
         am = getSystemService(AudioManager.class);
-        unregisterCurrentPolicy();
+        final int seq = opSeq.incrementAndGet();
 
-        try {
-            applyRoutesFromIntent(intent);
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
-            handleException(cause);
-        } catch (Throwable t) {
-            handleException(t);
+        if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+            final String msg = intent == null ? "Routing stopped (no configuration)." : "Stopped.";
+            serviceExecutor.execute(() -> stopAndClear(msg, false, startId));
+            return START_NOT_STICKY;
         }
+
+        final Intent intentCopy = new Intent(intent);
+        serviceExecutor.execute(() -> {
+            if (opSeq.get() != seq) {
+                return;
+            }
+            try {
+                applyRoutesFromIntent(intentCopy, seq, startId);
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                handleException(cause, startId);
+            } catch (Throwable t) {
+                handleException(t, startId);
+            }
+        });
         return START_NOT_STICKY;
     }
 
-    private void applyRoutesFromIntent(Intent intent) throws Exception {
+    private void applyRoutesFromIntent(Intent intent, int seq, int startId) throws Exception {
         if (am == null) {
-            failAndStop("AudioManager service unavailable.");
+            failAndStop("AudioManager service unavailable.", startId);
             return;
         }
+
+        unregisterCurrentPolicy();
+        RootShellHelper.daemonStop();
 
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) nm.cancel(ERR_NOTIF_ID);
@@ -136,15 +159,19 @@ public class RouteService extends Service {
         String appLabel2 = intent.getStringExtra(EXTRA_APP_LABEL_2);
         String devLabel2 = intent.getStringExtra(EXTRA_DEV_LABEL_2);
 
+        RoutingPlanner.EngineMode engineMode = RoutingPlanner.EngineMode.fromId(
+                intent.getStringExtra(EXTRA_ENGINE_MODE));
+        boolean disableOffload = intent.getBooleanExtra(EXTRA_DISABLE_OFFLOAD, true);
+
         if (pkg1 == null || pkg1.isEmpty() || dev1 < 0) {
-            failAndStop("Select App 1 and its output source.");
+            failAndStop("Select App 1 and its output source.", startId);
             return;
         }
 
         RoutingPlanner.RouteEntry entry1 = buildRouteEntry(
                 pkg1, appLabel1, dev1, devType1, devAddr1, devLabel1);
         if (entry1 == null) {
-            failAndStop("Output source for App 1 is no longer connected. Tap Refresh Devices.");
+            failAndStop("Output source for App 1 is no longer connected. Tap Refresh Devices.", startId);
             return;
         }
 
@@ -152,14 +179,18 @@ public class RouteService extends Service {
         if (pkg2 != null && !pkg2.isEmpty() && dev2 >= 0) {
             entry2 = buildRouteEntry(pkg2, appLabel2, dev2, devType2, devAddr2, devLabel2);
             if (entry2 == null) {
-                failAndStop("Output source for App 2 is no longer connected. Tap Refresh Devices.");
+                failAndStop("Output source for App 2 is no longer connected. Tap Refresh Devices.", startId);
                 return;
             }
         }
 
         RoutingPlanner.ValidationResult validation = RoutingPlanner.validateDualSelection(entry1, entry2);
         if (!validation.valid) {
-            failAndStop(validation.message);
+            failAndStop(validation.message, startId);
+            return;
+        }
+
+        if (opSeq.get() != seq) {
             return;
         }
 
@@ -167,26 +198,110 @@ public class RouteService extends Service {
         entries.add(entry1);
         if (entry2 != null) entries.add(entry2);
 
-        List<RoutingPlanner.DeviceMixGroup> groups = RoutingPlanner.groupByDevice(entries);
-        int result = registerPolicyWithRateFallback(groups);
-        if (result != AUDIO_SUCCESS) {
+        boolean rootGranted = RootShellHelper.probeRoot().granted;
+        boolean hasPrivPerm = AudioSystemHelper.hasRoutingPermission(this);
+        boolean lspActive = XposedPrefsStore.isLspActive(this);
+
+        // Always update / clear Xposed rules according to the active engine mode.
+        long now = System.currentTimeMillis();
+        String inactiveConfig = RoutingPlanner.serializeXposedConfig(
+                false, engineMode, entries, disableOffload, false, now);
+        String activeXposedConfig = RoutingPlanner.serializeXposedConfig(
+                true, engineMode, entries, disableOffload, false, now);
+
+        boolean policyOk = false;
+        String policyBackend = "";
+        String policyErrorDetail = "";
+
+        if (engineMode.usesAudioPolicy) {
+            if (rootGranted) {
+                String daemonRes = RootShellHelper.daemonApply(this, entries);
+                if (daemonRes.startsWith("OK")) {
+                    policyOk = true;
+                    policyBackend = "KernelSU/Root AudioPolicy";
+                } else {
+                    policyErrorDetail = daemonRes;
+                }
+            }
+            if (!policyOk && hasPrivPerm) {
+                List<RoutingPlanner.DeviceMixGroup> groups = RoutingPlanner.groupByDevice(entries);
+                int result = registerPolicyWithRateFallback(groups);
+                if (result == AUDIO_SUCCESS) {
+                    policyOk = true;
+                    policyBackend = "Priv-App AudioPolicy";
+                } else {
+                    unregisterCurrentPolicy();
+                    policyErrorDetail = "registerAudioPolicy code=" + result;
+                }
+            }
+        }
+
+        boolean lspPublished = false;
+        if (engineMode.usesLspHooks) {
+            lspPublished = XposedPrefsStore.publishRules(this, activeXposedConfig, rootGranted);
+            lastXposedSerialized = activeXposedConfig;
+        } else {
+            XposedPrefsStore.publishRules(this, inactiveConfig, rootGranted);
+            lastXposedSerialized = inactiveConfig;
+        }
+
+        if (opSeq.get() != seq) {
             unregisterCurrentPolicy();
-            failAndStop("Could not activate audio routing (code " + result
-                    + "). Make sure both selected devices are connected, pause/restart both apps once, and retry.");
+            RootShellHelper.daemonStop();
+            XposedPrefsStore.publishRules(this, inactiveConfig, rootGranted);
+            return;
+        }
+
+        // Validate outcome per chosen EngineMode
+        if (engineMode == RoutingPlanner.EngineMode.ROOT_POLICY_ONLY && !policyOk) {
+            String msg = !rootGranted && !hasPrivPerm
+                    ? "Root (KernelSU su) and priv-app MODIFY_AUDIO_ROUTING are both unavailable. "
+                            + "Open KernelSU Manager -> Superuser -> Grant root to Audio Router (or switch engine to LSPosed Hook Only)."
+                    : "AudioPolicy registration failed (" + policyErrorDetail + "). "
+                            + "Switch engine to LSPosed Hook Only or reconnect outputs and retry.";
+            failAndStop(msg, startId);
+            return;
+        }
+
+        if (engineMode == RoutingPlanner.EngineMode.HYBRID && !policyOk) {
+            if (!lspActive && !lspPublished) {
+                String msg = !rootGranted && !hasPrivPerm
+                        ? "Root (KernelSU su) is not granted and LSPosed module is inactive.\n"
+                                + "1) Open KernelSU -> Superuser -> Grant Audio Router.\n"
+                                + "2) Open LSPosed -> Modules -> Enable Audio Router and select both target apps."
+                        : "Could not register AudioPolicy (" + policyErrorDetail + ") and LSPosed is inactive.";
+                failAndStop(msg, startId);
+                return;
+            }
+        }
+
+        if (engineMode == RoutingPlanner.EngineMode.LSP_ONLY && !lspActive && !lspPublished) {
+            failAndStop("LSPosed XSharedPreferences is unavailable and Root is not granted. "
+                    + "Enable Audio Router in LSPosed Manager and select both target apps in scope.", startId);
             return;
         }
 
         activeEntry1 = entry1;
         activeEntry2 = entry2;
+        activeEngineMode = engineMode;
         active = true;
         lastError = false;
 
         String summary = formatRouteSummary(entry1, entry2);
-        if (validation.warning && !validation.message.isEmpty()) {
-            lastStatus = "Routing active:\n" + summary + "\n" + validation.message;
-        } else {
-            lastStatus = "Routing active:\n" + summary;
+        StringBuilder statusBuilder = new StringBuilder();
+        statusBuilder.append("Routing active (").append(formatActiveLayerNote(
+                engineMode, policyOk, policyBackend, lspActive, policyErrorDetail)).append("):\n");
+        statusBuilder.append(summary);
+        if (engineMode.usesLspHooks && !lspActive) {
+            statusBuilder.append("\nNote: Enable Audio Router in LSPosed Manager and check BOTH target apps in Scope so compressed offload bypass & track pinning activate.");
+        } else if (engineMode.usesLspHooks) {
+            statusBuilder.append("\nTip: Ensure BOTH routed apps are ticked inside LSPosed -> Audio Router -> Scope. If an app was already playing, pause & tap Play once.");
         }
+        if (validation.warning && !validation.message.isEmpty()) {
+            statusBuilder.append('\n').append(validation.message);
+        }
+
+        lastStatus = statusBuilder.toString();
 
         String shortTitle = entry2 != null
                 ? ("2 apps routed separately")
@@ -195,6 +310,27 @@ public class RouteService extends Service {
             nm.notify(NOTIF_ID, buildNotification(shortTitle, summary, true));
         }
         broadcastStatus();
+    }
+
+    private String formatActiveLayerNote(
+            RoutingPlanner.EngineMode mode,
+            boolean policyOk,
+            String policyBackend,
+            boolean lspActive,
+            String policyErr) {
+        if (mode == RoutingPlanner.EngineMode.LSP_ONLY) {
+            return lspActive ? "LSPosed Track Pin + Offload Bypass" : "LSPosed Config Synced";
+        }
+        if (mode == RoutingPlanner.EngineMode.ROOT_POLICY_ONLY) {
+            return policyBackend;
+        }
+        if (policyOk && lspActive) {
+            return policyBackend + " + LSPosed Pin";
+        }
+        if (policyOk) {
+            return policyBackend + " (LSPosed unchecked)";
+        }
+        return "LSPosed Pin fallback" + (policyErr.isEmpty() ? "" : " — Root/PrivApp inactive");
     }
 
     private RoutingPlanner.RouteEntry buildRouteEntry(
@@ -247,7 +383,7 @@ public class RouteService extends Service {
         Method mixBuild = mixBC.getMethod("build");
         Method addMix = polBC.getMethod("addMix", mixC);
 
-        Object pb = polBC.getConstructor(Context.class).newInstance(this);
+        Object pb = polBC.getConstructor(android.content.Context.class).newInstance(this);
         for (RoutingPlanner.DeviceMixGroup group : groups) {
             AudioDeviceInfo liveDev = AudioSystemHelper.findLiveDevice(
                     am,
@@ -288,21 +424,24 @@ public class RouteService extends Service {
         return code;
     }
 
-    private void handleException(Throwable t) {
+    private void handleException(Throwable t, int startId) {
         unregisterCurrentPolicy();
+        RootShellHelper.daemonStop();
         if (t instanceof SecurityException) {
             failAndStop("Permission denied: MODIFY_AUDIO_ROUTING is missing. "
-                    + "Install via the Magisk module (.zip) and reboot.");
+                    + "Grant Root access in KernelSU Manager (Superuser) OR flash the module (.zip) with overlayfs.",
+                    startId);
         } else if (t instanceof PackageManager.NameNotFoundException) {
-            failAndStop("One of the selected apps is no longer installed.");
+            failAndStop("One of the selected apps is no longer installed.", startId);
         } else {
             String msg = t.getMessage();
-            failAndStop("Routing failed: " + (msg != null && !msg.isEmpty() ? msg : t.getClass().getSimpleName()));
+            failAndStop("Routing failed: " + (msg != null && !msg.isEmpty() ? msg : t.getClass().getSimpleName()),
+                    startId);
         }
     }
 
-    private void failAndStop(String message) {
-        stopAndClear(message, true);
+    private void failAndStop(String message, int startId) {
+        stopAndClear(message, true, startId);
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             Notification err = new Notification.Builder(this, CHANNEL_ID)
@@ -316,8 +455,15 @@ public class RouteService extends Service {
         }
     }
 
-    private void stopAndClear(String message, boolean error) {
+    private void stopAndClear(String message, boolean error, int startId) {
         unregisterCurrentPolicy();
+        RootShellHelper.daemonStop();
+        boolean rootGranted = RootShellHelper.probeRoot().granted;
+        String inactive = RoutingPlanner.serializeXposedConfig(
+                false, activeEngineMode, null, true, false, System.currentTimeMillis());
+        XposedPrefsStore.publishRules(this, inactive, rootGranted);
+        lastXposedSerialized = inactive;
+
         activeEntry1 = null;
         activeEntry2 = null;
         active = false;
@@ -325,7 +471,11 @@ public class RouteService extends Service {
         lastStatus = message;
         broadcastStatus();
         stopForeground(STOP_FOREGROUND_REMOVE);
-        stopSelf();
+        if (startId > 0) {
+            stopSelf(startId);
+        } else {
+            stopSelf();
+        }
     }
 
     private void unregisterCurrentPolicy() {
@@ -387,18 +537,17 @@ public class RouteService extends Service {
         return b.build();
     }
 
-    private void broadcastStatus() {
-        Intent statusIntent = new Intent(ACTION_STATUS)
-                .setPackage(getPackageName())
-                .putExtra(EXTRA_ACTIVE, active)
-                .putExtra(EXTRA_ERROR, lastError)
-                .putExtra(EXTRA_MESSAGE, lastStatus);
-        sendBroadcast(statusIntent);
-    }
-
     @Override
     public void onDestroy() {
         unregisterCurrentPolicy();
+        serviceExecutor.execute(() -> {
+            RootShellHelper.daemonStop();
+            boolean rootGranted = RootShellHelper.probeRoot().granted;
+            String inactive = RoutingPlanner.serializeXposedConfig(
+                    false, activeEngineMode, null, true, false, System.currentTimeMillis());
+            XposedPrefsStore.publishRules(this, inactive, rootGranted);
+        });
+        serviceExecutor.shutdown();
         if (active) {
             activeEntry1 = null;
             activeEntry2 = null;
@@ -408,6 +557,15 @@ public class RouteService extends Service {
             broadcastStatus();
         }
         super.onDestroy();
+    }
+
+    private void broadcastStatus() {
+        Intent statusIntent = new Intent(ACTION_STATUS)
+                .setPackage(getPackageName())
+                .putExtra(EXTRA_ACTIVE, active)
+                .putExtra(EXTRA_ERROR, lastError)
+                .putExtra(EXTRA_MESSAGE, lastStatus);
+        sendBroadcast(statusIntent);
     }
 
     @Override

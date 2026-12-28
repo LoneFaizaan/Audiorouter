@@ -1,6 +1,6 @@
 id=audiorouter
-name=Audio Router (priv-app)
-version=1.1
-versionCode=2
+name=Audio Router (KernelSU + Magisk + LSPosed)
+version=1.2
+versionCode=3
 author=LoneFaizaan
-description=Installs Audio Router as a privileged app with MODIFY_AUDIO_ROUTING for dual-app audio output routing
+description=Dual-app audio output router using KernelSU/Magisk Root AudioPolicy + LSPosed AudioTrack pin & offload bypass.

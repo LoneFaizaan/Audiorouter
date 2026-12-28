@@ -11,6 +11,18 @@
         tools:ignore="QueryAllPackagesPermission"/>
     <application android:label="Audio Router" android:name=".App"
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true"/>
+        <meta-data
+            android:name="xposeddescription"
+            android:value="Per-app audio output routing pin &amp; compressed offload bypass for dual-output playback (enable module and select both apps in LSPosed)"/>
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82"/>
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true"/>
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

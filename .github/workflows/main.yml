@@ -55,8 +55,13 @@ jobs:
             "AudioRouter-${GITHUB_REF_NAME}.apk" \
             --verify-tag \
             --title "Audio Router ${GITHUB_REF_NAME}" \
-            --notes "Simultaneous 2-app audio output routing (App 1 -> Output 1 and App 2 -> Output 2).
+            --notes "Simultaneous 2-app audio output routing (App 1 -> Output 1 and App 2 -> Output 2) with KernelSU/Magisk Root AudioPolicy + built-in LSPosed AudioTrack pin & offload bypass.
+
+          Setup:
+          1. Flash AudioRouter-${GITHUB_REF_NAME}-magisk.zip in KernelSU / Magisk and reboot (or install AudioRouter-${GITHUB_REF_NAME}.apk as well if KernelSU LKM does not mount /system/priv-app).
+          2. Open KernelSU / Magisk Manager -> Superuser -> Grant root access to Audio Router.
+          3. Open LSPosed Manager -> Modules -> Enable Audio Router -> tick BOTH target apps in Scope (and reboot).
 
           Assets (matching signatures from CI run ${GITHUB_RUN_ID}):
-          - AudioRouter-${GITHUB_REF_NAME}-magisk.zip: Flash in Magisk / KernelSU / APatch and reboot.
-          - AudioRouter-${GITHUB_REF_NAME}.apk: Matching APK for updating an already-mounted priv-app."
+          - AudioRouter-${GITHUB_REF_NAME}-magisk.zip: Flashable KernelSU / Magisk / APatch module.
+          - AudioRouter-${GITHUB_REF_NAME}.apk: Matching APK & LSPosed module."

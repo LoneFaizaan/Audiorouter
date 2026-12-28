@@ -166,4 +166,71 @@ public class RoutingPlannerTest {
 
         assertEquals(0, RoutingPlanner.groupByDevice(Collections.emptyList()).size());
     }
+
+    @Test
+    public void xposedConfig_roundTripsActiveAndStopsCleanly() {
+        RoutingPlanner.DeviceTarget bt = dev(12, RoutingPlanner.TYPE_BLUETOOTH_A2DP, "AA:BB:CC|1\\2", "BT");
+        RoutingPlanner.DeviceTarget spk = dev(3, RoutingPlanner.TYPE_BUILTIN_SPEAKER, "", "Speaker");
+        List<RoutingPlanner.RouteEntry> entries = Arrays.asList(
+                route("com.spotify.music", "Spotify", 10201, bt),
+                route("com.google.android.youtube", "YouTube", 10202, spk)
+        );
+
+        String serialized = RoutingPlanner.serializeXposedConfig(
+                true, RoutingPlanner.EngineMode.HYBRID, entries, true, false, 998877L);
+        RoutingPlanner.XposedConfig parsed = RoutingPlanner.parseXposedConfig(serialized);
+        assertTrue(parsed.active);
+        assertEquals(RoutingPlanner.EngineMode.HYBRID, parsed.engineMode);
+        assertEquals(998877L, parsed.timestampMs);
+        assertEquals(2, parsed.rules.size());
+
+        RoutingPlanner.XposedRouteRule r1 = parsed.findRule("com.spotify.music");
+        assertEquals(12, r1.deviceId);
+        assertEquals(RoutingPlanner.TYPE_BLUETOOTH_A2DP, r1.deviceType);
+        assertEquals("AA:BB:CC|1\\2", r1.deviceAddress);
+        assertTrue(r1.disableOffload);
+        assertFalse(r1.forceUsageGame);
+
+        // ROOT_POLICY_ONLY drops LSPosed rules cleanly
+        String rootOnly = RoutingPlanner.serializeXposedConfig(
+                true, RoutingPlanner.EngineMode.ROOT_POLICY_ONLY, entries, true, true, 123L);
+        RoutingPlanner.XposedConfig parsedRoot = RoutingPlanner.parseXposedConfig(rootOnly);
+        assertTrue(parsedRoot.active);
+        assertEquals(RoutingPlanner.EngineMode.ROOT_POLICY_ONLY, parsedRoot.engineMode);
+        assertEquals(0, parsedRoot.rules.size());
+
+        // Inactive state disables lookup even if stale lines existed
+        RoutingPlanner.XposedConfig stopped = RoutingPlanner.parseXposedConfig(
+                RoutingPlanner.serializeXposedConfig(false, RoutingPlanner.EngineMode.LSP_ONLY, entries, true, false, 456L));
+        assertFalse(stopped.active);
+        assertEquals(null, stopped.findRule("com.spotify.music"));
+    }
+
+    @Test
+    public void daemonApplyCommand_roundTripsAddressesAndUids() {
+        RoutingPlanner.DeviceTarget bt = dev(12, RoutingPlanner.TYPE_BLUETOOTH_A2DP, "AA:BB:CC:DD:EE:FF", "BT");
+        RoutingPlanner.DeviceTarget usb = dev(15, RoutingPlanner.TYPE_USB_HEADSET, "card=1;device=0;", "USB");
+        List<RoutingPlanner.RouteEntry> entries = Arrays.asList(
+                route("com.spotify.music", "Spotify", 10201, bt),
+                route("com.google.android.youtube", "YouTube", 10202, usb)
+        );
+        String cmd = RoutingPlanner.buildDaemonApplyCommand(entries);
+        List<RoutingPlanner.DaemonMixTarget> parsed = RoutingPlanner.parseDaemonApplyCommand(cmd);
+        assertEquals(2, parsed.size());
+        assertEquals(RoutingPlanner.TYPE_BLUETOOTH_A2DP, parsed.get(0).deviceType);
+        assertEquals("AA:BB:CC:DD:EE:FF", parsed.get(0).deviceAddress);
+        assertEquals(Collections.singletonList(10201), parsed.get(0).uids);
+        assertEquals(RoutingPlanner.TYPE_USB_HEADSET, parsed.get(1).deviceType);
+        assertEquals("card=1;device=0;", parsed.get(1).deviceAddress);
+        assertEquals(Collections.singletonList(10202), parsed.get(1).uids);
+        assertEquals(0, RoutingPlanner.parseDaemonApplyCommand(RoutingPlanner.buildDaemonApplyCommand(Collections.emptyList())).size());
+    }
+
+    @Test
+    public void engineMode_fromIdDefaultsSafelyToHybrid() {
+        assertEquals(RoutingPlanner.EngineMode.LSP_ONLY, RoutingPlanner.EngineMode.fromId("lsp_only"));
+        assertEquals(RoutingPlanner.EngineMode.ROOT_POLICY_ONLY, RoutingPlanner.EngineMode.fromId("ROOT_POLICY_ONLY"));
+        assertEquals(RoutingPlanner.EngineMode.HYBRID, RoutingPlanner.EngineMode.fromId("unknown_mode"));
+        assertEquals(RoutingPlanner.EngineMode.HYBRID, RoutingPlanner.EngineMode.fromId(null));
+    }
 }

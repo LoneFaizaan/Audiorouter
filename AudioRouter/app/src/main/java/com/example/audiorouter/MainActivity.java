@@ -4,6 +4,8 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -35,6 +37,9 @@ import android.widget.ListView;
 import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
+import com.example.audiorouter.xposed.XposedPrefsStore;
+import com.example.audiorouter.xposed.XposedStatus;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -57,6 +62,8 @@ public class MainActivity extends Activity {
     private static final String KEY_DEV_ID_2 = "dev_id_2";
     private static final String KEY_DEV_TYPE_2 = "dev_type_2";
     private static final String KEY_DEV_ADDR_2 = "dev_addr_2";
+    private static final String KEY_ENGINE_MODE = "engine_mode";
+    private static final String KEY_DISABLE_OFFLOAD = "disable_offload";
 
     private static final class AppEntry {
         final String packageName;
@@ -74,6 +81,7 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService rootExecutor = Executors.newSingleThreadExecutor();
     private final Map<String, Drawable> iconCache = new HashMap<>();
 
     private final List<AppEntry> apps = new ArrayList<>();
@@ -82,16 +90,19 @@ public class MainActivity extends Activity {
     private AppEntry selectedApp1;
     private AppEntry selectedApp2;
     private boolean route2Enabled = true;
+    private RoutingPlanner.EngineMode selectedEngineMode = RoutingPlanner.EngineMode.HYBRID;
+    private boolean disableOffload = true;
     private boolean suppressUiEvents = false;
     private boolean receiversRegistered = false;
 
     private TextView permissionBanner;
+    private TextView rootBadge, lspBadge, privAppBadge, envHintText, engineHintText;
     private LinearLayout app1Row, app2Row, route2Content;
     private ImageView app1Icon, app2Icon;
     private TextView app1Name, app1Pkg, app2Name, app2Pkg, route2DisabledHint;
-    private Spinner device1Spinner, device2Spinner;
-    private Switch route2Switch, multiFocusSwitch;
-    private Button swapOutputsButton, startButton, refreshButton, stopButton;
+    private Spinner device1Spinner, device2Spinner, engineSpinner;
+    private Switch route2Switch, multiFocusSwitch, disableOffloadSwitch;
+    private Button testRootButton, swapOutputsButton, startButton, refreshButton, stopButton, copyDiagButton;
     private TextView validationBanner, multiFocusHint, statusBadge, statusText, livePlaybackText;
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
@@ -132,12 +143,16 @@ public class MainActivity extends Activity {
         audioManager = getSystemService(AudioManager.class);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         route2Enabled = prefs.getBoolean(KEY_ROUTE_2_ENABLED, true);
+        selectedEngineMode = RoutingPlanner.EngineMode.fromId(
+                prefs.getString(KEY_ENGINE_MODE, RoutingPlanner.EngineMode.HYBRID.id));
+        disableOffload = prefs.getBoolean(KEY_DISABLE_OFFLOAD, true);
 
         bindViews();
+        setupEngineControls();
         wireInteractions();
         requestNeededRuntimePermissions();
 
-        updatePermissionBanner();
+        updateEnvironmentStatusAsync(false);
         applyRoute2ToggleState(route2Enabled);
         loadDevices();
         loadAppsAsync();
@@ -171,7 +186,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        updatePermissionBanner();
+        updateEnvironmentStatusAsync(false);
         syncMultiFocusSwitch();
         loadDevices();
         refreshServiceStatusViews();
@@ -196,11 +211,18 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         executor.shutdownNow();
+        rootExecutor.shutdownNow();
         super.onDestroy();
     }
 
     private void bindViews() {
         permissionBanner = findViewById(R.id.permissionBanner);
+        rootBadge = findViewById(R.id.rootBadge);
+        lspBadge = findViewById(R.id.lspBadge);
+        privAppBadge = findViewById(R.id.privAppBadge);
+        envHintText = findViewById(R.id.envHintText);
+        testRootButton = findViewById(R.id.testRootButton);
+
         app1Row = findViewById(R.id.app1Row);
         app1Icon = findViewById(R.id.app1Icon);
         app1Name = findViewById(R.id.app1Name);
@@ -219,6 +241,9 @@ public class MainActivity extends Activity {
         device2Spinner = findViewById(R.id.device2Spinner);
 
         validationBanner = findViewById(R.id.validationBanner);
+        engineSpinner = findViewById(R.id.engineSpinner);
+        engineHintText = findViewById(R.id.engineHintText);
+        disableOffloadSwitch = findViewById(R.id.disableOffloadSwitch);
         startButton = findViewById(R.id.startButton);
         refreshButton = findViewById(R.id.refreshButton);
         stopButton = findViewById(R.id.stopButton);
@@ -229,9 +254,49 @@ public class MainActivity extends Activity {
         statusBadge = findViewById(R.id.statusBadge);
         statusText = findViewById(R.id.statusText);
         livePlaybackText = findViewById(R.id.livePlaybackText);
+        copyDiagButton = findViewById(R.id.copyDiagButton);
+    }
+
+    private void setupEngineControls() {
+        RoutingPlanner.EngineMode[] modes = RoutingPlanner.EngineMode.values();
+        List<String> labels = new ArrayList<>(modes.length);
+        int selectedIdx = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels.add(modes[i].label);
+            if (modes[i] == selectedEngineMode) {
+                selectedIdx = i;
+            }
+        }
+        ArrayAdapter<String> engineAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, labels);
+        engineAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        suppressUiEvents = true;
+        engineSpinner.setAdapter(engineAdapter);
+        engineSpinner.setSelection(selectedIdx, false);
+        disableOffloadSwitch.setChecked(disableOffload);
+        suppressUiEvents = false;
+        updateEngineHintViews();
+    }
+
+    private void updateEngineHintViews() {
+        boolean usesLsp = selectedEngineMode.usesLspHooks;
+        disableOffloadSwitch.setEnabled(usesLsp);
+        disableOffloadSwitch.setAlpha(usesLsp ? 1.0f : 0.45f);
+        switch (selectedEngineMode) {
+            case LSP_ONLY:
+                engineHintText.setText("Pure LSPosed per-app pin (AudioTrack/MediaPlayer + offload bypass). Try this if OEM HAL mixes ignore AudioPolicy.");
+                break;
+            case ROOT_POLICY_ONLY:
+                engineHintText.setText("Pure KernelSU/PrivApp UID AudioPolicy mix. Best for browsers, games, and native AAudio tracks without Xposed.");
+                break;
+            default:
+                engineHintText.setText("Combines KernelSU UID-0 AudioPolicy + setUidDeviceAffinity with LSPosed track pin & offload bypass.");
+                break;
+        }
     }
 
     private void wireInteractions() {
+        testRootButton.setOnClickListener(v -> updateEnvironmentStatusAsync(true));
         app1Row.setOnClickListener(v -> showAppPickerDialog(1));
         app2Row.setOnClickListener(v -> showAppPickerDialog(2));
 
@@ -251,6 +316,28 @@ public class MainActivity extends Activity {
         device1Spinner.setOnItemSelectedListener(spinnerListener);
         device2Spinner.setOnItemSelectedListener(spinnerListener);
 
+        engineSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (suppressUiEvents) return;
+                RoutingPlanner.EngineMode[] modes = RoutingPlanner.EngineMode.values();
+                if (pos >= 0 && pos < modes.length) {
+                    selectedEngineMode = modes[pos];
+                    prefs.edit().putString(KEY_ENGINE_MODE, selectedEngineMode.id).apply();
+                    updateEngineHintViews();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
+        disableOffloadSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+            if (suppressUiEvents) return;
+            disableOffload = isChecked;
+            prefs.edit().putBoolean(KEY_DISABLE_OFFLOAD, isChecked).apply();
+        });
+
         swapOutputsButton.setOnClickListener(v -> swapOutputs());
 
         route2Switch.setOnCheckedChangeListener((btn, isChecked) -> {
@@ -264,6 +351,7 @@ public class MainActivity extends Activity {
         refreshButton.setOnClickListener(v -> {
             loadDevices();
             refreshLivePlaybackViews();
+            updateEnvironmentStatusAsync(false);
         });
 
         startButton.setOnClickListener(v -> startOrUpdateRouting());
@@ -273,17 +361,28 @@ public class MainActivity extends Activity {
             startService(stopIntent);
         });
 
+        copyDiagButton.setOnClickListener(v -> collectAndShowDiagnostics());
+
         multiFocusSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
             if (suppressUiEvents) return;
-            AudioSystemHelper.MultiFocusResult res =
-                    AudioSystemHelper.setMultiAudioFocusEnabled(this, isChecked);
             multiFocusHint.setVisibility(View.VISIBLE);
-            multiFocusHint.setText(res.message);
-            if (!res.success) {
-                suppressUiEvents = true;
-                multiFocusSwitch.setChecked(res.enabled);
-                suppressUiEvents = false;
-            }
+            multiFocusHint.setText("Updating Multi-Audio Focus...");
+            multiFocusSwitch.setEnabled(false);
+            rootExecutor.execute(() -> {
+                AudioSystemHelper.MultiFocusResult res =
+                        AudioSystemHelper.setMultiAudioFocusWithRootFallback(MainActivity.this, isChecked);
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    multiFocusSwitch.setEnabled(true);
+                    multiFocusHint.setVisibility(View.VISIBLE);
+                    multiFocusHint.setText(res.message);
+                    if (!res.success) {
+                        suppressUiEvents = true;
+                        multiFocusSwitch.setChecked(res.enabled);
+                        suppressUiEvents = false;
+                    }
+                });
+            });
         });
     }
 
@@ -302,9 +401,74 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void updatePermissionBanner() {
-        boolean granted = AudioSystemHelper.hasRoutingPermission(this);
-        permissionBanner.setVisibility(granted ? View.GONE : View.VISIBLE);
+    private void updateEnvironmentStatusAsync(boolean userTriggered) {
+        if (userTriggered) {
+            testRootButton.setEnabled(false);
+            testRootButton.setText("Checking...");
+        }
+        rootExecutor.execute(() -> {
+            RootShellHelper.RootStatus root = RootShellHelper.probeRoot();
+            boolean privGranted = AudioSystemHelper.hasRoutingPermission(MainActivity.this);
+            boolean xshared = XposedPrefsStore.isXSharedPrefsSupported(MainActivity.this);
+            boolean selfHooked = XposedStatus.isSelfHooked();
+            boolean lspActive = xshared || selfHooked;
+
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                testRootButton.setEnabled(true);
+                testRootButton.setText("Request / Check Root");
+
+                if (root.granted) {
+                    rootBadge.setText("Root: OK (su)");
+                    rootBadge.setBackgroundResource(R.drawable.bg_banner_ok);
+                    rootBadge.setTextColor(getColor(R.color.status_ok_text));
+                } else {
+                    rootBadge.setText("Root: Missing");
+                    rootBadge.setBackgroundResource(R.drawable.bg_banner_err);
+                    rootBadge.setTextColor(getColor(R.color.status_err_text));
+                }
+
+                if (lspActive) {
+                    lspBadge.setText("LSPosed: Active");
+                    lspBadge.setBackgroundResource(R.drawable.bg_banner_ok);
+                    lspBadge.setTextColor(getColor(R.color.status_ok_text));
+                } else {
+                    lspBadge.setText("LSPosed: Off");
+                    lspBadge.setBackgroundResource(R.drawable.bg_banner_warn);
+                    lspBadge.setTextColor(getColor(R.color.status_warn_text));
+                }
+
+                if (privGranted) {
+                    privAppBadge.setText("PrivApp: On");
+                    privAppBadge.setBackgroundResource(R.drawable.bg_banner_ok);
+                    privAppBadge.setTextColor(getColor(R.color.status_ok_text));
+                } else {
+                    privAppBadge.setText(root.granted ? "PrivApp: Via su" : "PrivApp: Off");
+                    privAppBadge.setBackgroundResource(R.drawable.bg_pill_idle);
+                    privAppBadge.setTextColor(getColor(R.color.status_idle_text));
+                }
+
+                boolean nothingAvailable = !root.granted && !privGranted && !lspActive;
+                permissionBanner.setVisibility(nothingAvailable ? View.VISIBLE : View.GONE);
+
+                if (root.granted && lspActive) {
+                    envHintText.setText("Ready: KernelSU su + LSPosed active. Tick BOTH routed target apps in LSPosed -> Audio Router -> Scope.");
+                } else if (root.granted) {
+                    envHintText.setText("KernelSU su granted. For streaming apps with DSP offload (Spotify/YouTube), also enable Audio Router + both apps in LSPosed.");
+                } else if (lspActive) {
+                    envHintText.setText("LSPosed active. Grant Root in KernelSU -> Superuser -> Audio Router for Hybrid mode, or pick 'LSPosed Hook Only'.");
+                } else {
+                    envHintText.setText("Open KernelSU Manager -> Superuser -> Grant Audio Router, AND enable Audio Router + both apps in LSPosed.");
+                }
+
+                if (userTriggered) {
+                    String msg = root.granted
+                            ? "KernelSU/Magisk Root granted (" + root.summary + ")"
+                            : "Root not granted (" + root.summary + "). Enable Audio Router in KernelSU -> Superuser.";
+                    Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                }
+            });
+        });
     }
 
     private void syncMultiFocusSwitch() {
@@ -589,6 +753,8 @@ public class MainActivity extends Activity {
         if (selectedApp1 != null) ed.putString(KEY_PKG_1, selectedApp1.packageName);
         if (selectedApp2 != null) ed.putString(KEY_PKG_2, selectedApp2.packageName);
         ed.putBoolean(KEY_ROUTE_2_ENABLED, route2Enabled);
+        ed.putString(KEY_ENGINE_MODE, selectedEngineMode.id);
+        ed.putBoolean(KEY_DISABLE_OFFLOAD, disableOffload);
         ed.apply();
         persistDeviceSelections();
     }
@@ -660,6 +826,8 @@ public class MainActivity extends Activity {
 
         Intent i = new Intent(this, RouteService.class)
                 .setAction(RouteService.ACTION_START)
+                .putExtra(RouteService.EXTRA_ENGINE_MODE, selectedEngineMode.id)
+                .putExtra(RouteService.EXTRA_DISABLE_OFFLOAD, disableOffload)
                 .putExtra(RouteService.EXTRA_PKG_1, selectedApp1.packageName)
                 .putExtra(RouteService.EXTRA_APP_LABEL_1, selectedApp1.label)
                 .putExtra(RouteService.EXTRA_DEV_1, d1.target.deviceId)
@@ -683,6 +851,34 @@ public class MainActivity extends Activity {
         statusBadge.setTextColor(getColor(R.color.status_idle_text));
         statusText.setText("Applying audio routing...");
         startForegroundService(i);
+    }
+
+    private void collectAndShowDiagnostics() {
+        copyDiagButton.setEnabled(false);
+        copyDiagButton.setText("Collecting diagnostics...");
+        rootExecutor.execute(() -> {
+            String diag = RootShellHelper.collectAudioDiagnostics(
+                    MainActivity.this,
+                    RouteService.getLastStatus(),
+                    RouteService.getLastXposedSerialized());
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                copyDiagButton.setEnabled(true);
+                copyDiagButton.setText("Copy & Inspect Audio Diagnostics");
+
+                ClipboardManager cm = getSystemService(ClipboardManager.class);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("AudioRouter Diagnostics", diag));
+                    Toast.makeText(MainActivity.this, "Diagnostics copied to clipboard.", Toast.LENGTH_SHORT).show();
+                }
+
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Audio Router Diagnostics")
+                        .setMessage(diag)
+                        .setPositiveButton("Close", null)
+                        .show();
+            });
+        });
     }
 
     private void refreshServiceStatusViews() {

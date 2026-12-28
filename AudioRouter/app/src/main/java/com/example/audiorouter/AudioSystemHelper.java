@@ -272,4 +272,27 @@ public final class AudioSystemHelper {
                     "Multi-Audio Focus unavailable (" + t.getClass().getSimpleName() + ").");
         }
     }
+
+    public static MultiFocusResult setMultiAudioFocusWithRootFallback(Context ctx, boolean enabled) {
+        MultiFocusResult direct = setMultiAudioFocusEnabled(ctx, enabled);
+        if (direct.success) {
+            return direct;
+        }
+        RootShellHelper.RootStatus root = RootShellHelper.probeRoot();
+        if (root.granted) {
+            String daemonRes = RootShellHelper.daemonSetMultiFocus(ctx, enabled);
+            if (daemonRes.startsWith("OK")) {
+                return new MultiFocusResult(
+                        true,
+                        enabled,
+                        enabled ? "Multi-Audio Focus enabled via KernelSU/Root (both apps can play together)."
+                                : "Multi-Audio Focus turned off via KernelSU/Root.");
+            }
+            return new MultiFocusResult(
+                    false,
+                    readMultiAudioFocusSetting(ctx),
+                    "Root Multi-Audio Focus failed (" + daemonRes + "). " + direct.message);
+        }
+        return direct;
+    }
 }

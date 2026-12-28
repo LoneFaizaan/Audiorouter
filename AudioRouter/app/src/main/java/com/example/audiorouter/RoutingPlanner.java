@@ -312,4 +312,279 @@ public final class RoutingPlanner {
         }
         return result;
     }
+
+    public enum EngineMode {
+        HYBRID("hybrid", "Hybrid (Root AudioPolicy + LSPosed)", true, true),
+        LSP_ONLY("lsp_only", "LSPosed Hook Only (Track Pin + No Offload)", false, true),
+        ROOT_POLICY_ONLY("root_policy_only", "Root AudioPolicy Only", true, false);
+
+        public final String id;
+        public final String label;
+        public final boolean usesAudioPolicy;
+        public final boolean usesLspHooks;
+
+        EngineMode(String id, String label, boolean usesAudioPolicy, boolean usesLspHooks) {
+            this.id = id;
+            this.label = label;
+            this.usesAudioPolicy = usesAudioPolicy;
+            this.usesLspHooks = usesLspHooks;
+        }
+
+        public static EngineMode fromId(String id) {
+            if (id != null) {
+                for (EngineMode m : values()) {
+                    if (m.id.equalsIgnoreCase(id.trim())) {
+                        return m;
+                    }
+                }
+            }
+            return HYBRID;
+        }
+    }
+
+    public static final class XposedRouteRule {
+        public final String packageName;
+        public final int deviceId;
+        public final int deviceType;
+        public final String deviceAddress;
+        public final boolean disableOffload;
+        public final boolean forceUsageGame;
+
+        public XposedRouteRule(
+                String packageName,
+                int deviceId,
+                int deviceType,
+                String deviceAddress,
+                boolean disableOffload,
+                boolean forceUsageGame) {
+            this.packageName = packageName != null ? packageName.trim() : "";
+            this.deviceId = deviceId;
+            this.deviceType = deviceType;
+            this.deviceAddress = deviceAddress != null ? deviceAddress : "";
+            this.disableOffload = disableOffload;
+            this.forceUsageGame = forceUsageGame;
+        }
+    }
+
+    public static final class XposedConfig {
+        public final boolean active;
+        public final EngineMode engineMode;
+        public final long timestampMs;
+        public final List<XposedRouteRule> rules;
+
+        public XposedConfig(boolean active, EngineMode engineMode, long timestampMs, List<XposedRouteRule> rules) {
+            this.active = active;
+            this.engineMode = engineMode != null ? engineMode : EngineMode.HYBRID;
+            this.timestampMs = timestampMs;
+            this.rules = rules != null ? rules : new ArrayList<>();
+        }
+
+        public XposedRouteRule findRule(String packageName) {
+            if (!active || packageName == null) return null;
+            for (XposedRouteRule r : rules) {
+                if (packageName.equals(r.packageName)) {
+                    return r;
+                }
+            }
+            return null;
+        }
+    }
+
+    public static String serializeXposedConfig(
+            boolean active,
+            EngineMode engineMode,
+            List<RouteEntry> entries,
+            boolean disableOffload,
+            boolean forceUsageGame,
+            long timestampMs) {
+        EngineMode mode = engineMode != null ? engineMode : EngineMode.HYBRID;
+        StringBuilder sb = new StringBuilder();
+        sb.append("#V=1|ACTIVE=").append(active ? "1" : "0")
+                .append("|ENGINE=").append(mode.id)
+                .append("|TS=").append(timestampMs)
+                .append('\n');
+        if (active && mode.usesLspHooks && entries != null) {
+            for (RouteEntry e : entries) {
+                if (e == null || e.target == null || e.packageName.isEmpty()) continue;
+                sb.append("RULE|")
+                        .append(escapePipe(e.packageName)).append('|')
+                        .append(e.target.deviceId).append('|')
+                        .append(e.target.deviceType).append('|')
+                        .append(escapePipe(e.target.deviceAddress)).append('|')
+                        .append(disableOffload ? "1" : "0").append('|')
+                        .append(forceUsageGame ? "1" : "0")
+                        .append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    public static XposedConfig parseXposedConfig(String raw) {
+        boolean active = false;
+        EngineMode mode = EngineMode.HYBRID;
+        long ts = 0L;
+        List<XposedRouteRule> rules = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return new XposedConfig(false, mode, 0L, rules);
+        }
+        String[] lines = raw.split("\\r?\\n");
+        for (String line : lines) {
+            if (line == null || line.isEmpty()) continue;
+            if (line.startsWith("#")) {
+                String[] parts = line.substring(1).split("\\|");
+                for (String p : parts) {
+                    int eq = p.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = p.substring(0, eq);
+                    String v = p.substring(eq + 1);
+                    if ("ACTIVE".equals(k)) {
+                        active = "1".equals(v);
+                    } else if ("ENGINE".equals(k)) {
+                        mode = EngineMode.fromId(v);
+                    } else if ("TS".equals(k)) {
+                        try {
+                            ts = Long.parseLong(v);
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+                continue;
+            }
+            if (line.startsWith("RULE|")) {
+                List<String> fields = splitEscapedPipes(line);
+                if (fields.size() >= 7) {
+                    try {
+                        String pkg = fields.get(1);
+                        int devId = Integer.parseInt(fields.get(2));
+                        int devType = Integer.parseInt(fields.get(3));
+                        String devAddr = fields.get(4);
+                        boolean noOffload = "1".equals(fields.get(5));
+                        boolean forceGame = "1".equals(fields.get(6));
+                        if (!pkg.isEmpty()) {
+                            rules.add(new XposedRouteRule(pkg, devId, devType, devAddr, noOffload, forceGame));
+                        }
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        if (!mode.usesLspHooks) {
+            rules.clear();
+        }
+        return new XposedConfig(active, mode, ts, rules);
+    }
+
+    public static final class DaemonMixTarget {
+        public final int deviceType;
+        public final String deviceAddress;
+        public final List<Integer> uids;
+
+        public DaemonMixTarget(int deviceType, String deviceAddress, List<Integer> uids) {
+            this.deviceType = deviceType;
+            this.deviceAddress = deviceAddress != null ? deviceAddress : "";
+            this.uids = uids != null ? uids : new ArrayList<>();
+        }
+    }
+
+    public static String buildDaemonApplyCommand(List<RouteEntry> entries) {
+        List<DeviceMixGroup> groups = groupByDevice(entries != null ? entries : new ArrayList<RouteEntry>());
+        StringBuilder sb = new StringBuilder("APPLY");
+        for (DeviceMixGroup group : groups) {
+            sb.append(' ')
+                    .append(group.target.deviceType)
+                    .append(':')
+                    .append(toHex(group.target.deviceAddress))
+                    .append(':');
+            for (int i = 0; i < group.entries.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(group.entries.get(i).uid);
+            }
+        }
+        return sb.toString();
+    }
+
+    public static List<DaemonMixTarget> parseDaemonApplyCommand(String line) {
+        List<DaemonMixTarget> out = new ArrayList<>();
+        if (line == null) return out;
+        String trimmed = line.trim();
+        if (!trimmed.startsWith("APPLY")) return out;
+        String[] tokens = trimmed.split("\\s+");
+        for (int i = 1; i < tokens.length; i++) {
+            String[] parts = tokens[i].split(":", 3);
+            if (parts.length < 3) continue;
+            try {
+                int type = Integer.parseInt(parts[0]);
+                String addr = fromHex(parts[1]);
+                List<Integer> uids = new ArrayList<>();
+                for (String u : parts[2].split(",")) {
+                    if (!u.isEmpty()) {
+                        uids.add(Integer.parseInt(u));
+                    }
+                }
+                if (!uids.isEmpty()) {
+                    out.add(new DaemonMixTarget(type, addr, uids));
+                }
+            } catch (IllegalArgumentException ignored) {}
+        }
+        return out;
+    }
+
+    private static String escapePipe(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\') sb.append("\\\\");
+            else if (c == '|') sb.append("\\|");
+            else if (c == '\n' || c == '\r') sb.append(' ');
+            else sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static List<String> splitEscapedPipes(String line) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean esc = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (esc) {
+                cur.append(c);
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '|') {
+                out.add(cur.toString());
+                cur.setLength(0);
+            } else {
+                cur.append(c);
+            }
+        }
+        out.add(cur.toString());
+        return out;
+    }
+
+    private static String toHex(String s) {
+        if (s == null || s.isEmpty()) return "";
+        byte[] bytes = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        char[] hex = new char[bytes.length * 2];
+        final char[] digits = "0123456789abcdef".toCharArray();
+        for (int i = 0; i < bytes.length; i++) {
+            int b = bytes[i] & 0xFF;
+            hex[i * 2] = digits[b >>> 4];
+            hex[i * 2 + 1] = digits[b & 0x0F];
+        }
+        return new String(hex);
+    }
+
+    private static String fromHex(String hex) {
+        if (hex == null || hex.isEmpty()) return "";
+        if ((hex.length() & 1) != 0) throw new IllegalArgumentException("Odd hex length");
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) throw new IllegalArgumentException("Bad hex");
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return new String(out, java.nio.charset.StandardCharsets.UTF_8);
+    }
 }
